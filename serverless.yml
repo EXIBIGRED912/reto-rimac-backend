@@ -1,0 +1,223 @@
+service: rimac-appointments
+frameworkVersion: '3'
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: us-east-1
+  stage: dev
+  httpApi:
+    cors: true
+  environment:
+    APPOINTMENTS_TABLE: ${self:service}-${sls:stage}-appointments
+    APPOINTMENTS_TOPIC_ARN:
+      Ref: AppointmentsTopic
+
+functions:
+
+  appointment:
+    handler: src/handlers/appointment.handler
+    events:
+      - httpApi:
+          method: POST
+          path: /appointments
+      - httpApi:
+          method: GET
+          path: /insured/{insuredId}
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:PutItem
+          - dynamodb:Query
+        Resource:
+          - Fn::GetAtt: [AppointmentsTable, Arn]
+          - Fn::Join:
+              - ''
+              - - Fn::GetAtt: [AppointmentsTable, Arn]
+                - /index/*
+      - Effect: Allow
+        Action:
+          - sns:Publish
+        Resource:
+          Ref: AppointmentsTopic
+
+
+  appointment_pe:
+    handler: src/handlers/appointment_pe.handler
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt: [AppointmentQueuePE, Arn]
+          batchSize: 1
+    iamRoleStatements:
+      - Effect: Allow
+        Action: [events:PutEvents]
+        Resource: "*"
+
+
+  appointment_cl:
+    handler: src/handlers/appointment_cl.handler
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt: [AppointmentQueueCL, Arn]
+          batchSize: 1
+    iamRoleStatements:
+      - Effect: Allow
+        Action: [events:PutEvents]
+        Resource: "*"
+
+ 
+  appointment_status_updater:
+    handler: src/handlers/appointment_status_updater.handler
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt: [ConfirmationQueue, Arn]
+          batchSize: 1
+    iamRoleStatements:
+      - Effect: Allow
+        Action: [dynamodb:UpdateItem]
+        Resource:
+          Fn::GetAtt: [AppointmentsTable, Arn]
+
+resources:
+  Resources:
+ 
+    AppointmentsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.APPOINTMENTS_TABLE}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: insuredId
+            AttributeType: S
+          - AttributeName: requestId
+            AttributeType: S
+        KeySchema:
+          - AttributeName: insuredId
+            KeyType: HASH
+          - AttributeName: requestId
+            KeyType: RANGE
+
+ 
+    AppointmentsTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: ${self:service}-${sls:stage}-appointments-topic
+
+    AppointmentQueuePE:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${sls:stage}-pe
+    AppointmentQueueCL:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${sls:stage}-cl
+
+   
+    SnsSubscriptionPE:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn:
+          Ref: AppointmentsTopic
+        Protocol: sqs
+        Endpoint:
+          Fn::GetAtt: [AppointmentQueuePE, Arn]
+        FilterPolicy:
+          countryISO: ["PE"]
+        RawMessageDelivery: true
+
+    SnsSubscriptionCL:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn:
+          Ref: AppointmentsTopic
+        Protocol: sqs
+        Endpoint:
+          Fn::GetAtt: [AppointmentQueueCL, Arn]
+        FilterPolicy:
+          countryISO: ["CL"]
+        RawMessageDelivery: true
+
+   
+    SQSPolicyPE:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - Ref: AppointmentQueuePE
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: Allow-SNS-SendMessage-PE
+              Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: SQS:SendMessage
+              Resource:
+                Fn::GetAtt: [AppointmentQueuePE, Arn]
+              Condition:
+                ArnEquals:
+                  aws:SourceArn:
+                    Ref: AppointmentsTopic
+
+    SQSPolicyCL:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - Ref: AppointmentQueueCL
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: Allow-SNS-SendMessage-CL
+              Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: SQS:SendMessage
+              Resource:
+                Fn::GetAtt: [AppointmentQueueCL, Arn]
+              Condition:
+                ArnEquals:
+                  aws:SourceArn:
+                    Ref: AppointmentsTopic
+
+   
+    ConfirmationQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${sls:stage}-confirmations
+
+   
+    AppointmentCompletedRule:
+      Type: AWS::Events::Rule
+      Properties:
+        Name: ${self:service}-${sls:stage}-completed-rule
+        EventPattern:
+          source: ["rimac.appointments"]
+          detail-type: ["AppointmentCompleted"]
+        Targets:
+          - Arn:
+              Fn::GetAtt: [ConfirmationQueue, Arn]
+            Id: target-confirmations-sqs
+
+   
+    AllowEventsToSQS:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - Ref: ConfirmationQueue
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: Allow-EventBridge
+              Effect: Allow
+              Principal:
+                Service: events.amazonaws.com
+              Action: SQS:SendMessage
+              Resource:
+                Fn::GetAtt: [ConfirmationQueue, Arn]
+
+plugins:
+  - serverless-esbuild
+  - serverless-iam-roles-per-function
+  - serverless-offline
